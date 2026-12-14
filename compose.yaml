@@ -1,0 +1,10 @@
+services:
+  vpn-checker:
+    build: .
+    container_name: vpn-checker
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./config:/app/config:ro
+    working_dir: /app

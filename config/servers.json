@@ -1,0 +1,14 @@
+[
+  {
+    "name": "server1",
+    "url": "https://XXX.XXX.XXX.XXX"
+  },
+  {
+    "name": "server2",
+    "url": "https://XXX.XXX.XXX.XXX"
+  },
+  {
+    "name": "server3",
+    "url": "https://XXX.XXX.XXX.XXX"
+  }
+]
