@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,6 +57,10 @@ func main() {
 		slog.Error("invalid ADMIN_IDS configuration", "error", err)
 		os.Exit(1)
 	}
+	statePath := strings.TrimSpace(os.Getenv("STATE_FILE"))
+	if statePath == "" {
+		statePath = "data/availability.json"
+	}
 
 	timeout := durationEnv("HTTP_TIMEOUT", 12*time.Second, logger)
 	interval := durationEnv("CHECK_INTERVAL", 0, logger)
@@ -72,7 +79,7 @@ func main() {
 
 	bot := telegramBot{token: token, client: &http.Client{Timeout: 40 * time.Second}, probeClient: client, servers: configuredServers, admins: admins}
 	if interval > 0 {
-		go runScheduler(ctx, interval, &bot)
+		go runScheduler(ctx, interval, statePath, &bot)
 		slog.Info("scheduled checks enabled", "interval", interval.String())
 	}
 	if err := bot.run(ctx); err != nil && !errors.Is(err, context.Canceled) {
@@ -194,18 +201,146 @@ func checkAll(ctx context.Context, client *http.Client, servers []server) []prob
 	return results
 }
 
-func runScheduler(ctx context.Context, interval time.Duration, bot *telegramBot) {
+type monitorStatus string
+
+const (
+	monitorUnknown monitorStatus = "unknown"
+	monitorUp      monitorStatus = "up"
+	monitorDown    monitorStatus = "down"
+	monitorConfirm               = 3
+)
+
+type monitorState struct {
+	Status            monitorStatus `json:"status"`
+	ConfigFingerprint string        `json:"config_fingerprint"`
+	UpdatedAt         time.Time     `json:"updated_at"`
+	UpStreak          int           `json:"-"`
+	DownStreak        int           `json:"-"`
+}
+
+func runScheduler(ctx context.Context, interval time.Duration, statePath string, bot *telegramBot) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	states, err := loadMonitorStates(statePath, bot.servers)
+	if err != nil {
+		slog.Warn("could not restore monitor states; starting with unknown states", "error", err)
+		states = make(map[string]*monitorState)
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			results := checkAll(ctx, bot.probeClient, bot.servers)
-			bot.notifyAdmins(ctx, formatReport(results))
+			for _, target := range bot.servers {
+				if ctx.Err() != nil {
+					return
+				}
+				result := probe(ctx, bot.probeClient, target)
+				state := states[target.Name]
+				fingerprint := serverFingerprint(target)
+				if state == nil || state.ConfigFingerprint != fingerprint {
+					state = &monitorState{Status: monitorUnknown, ConfigFingerprint: fingerprint}
+					states[target.Name] = state
+				}
+				previous := state.Status
+				healthy := result.err == nil && result.status == http.StatusOK
+				if healthy {
+					state.UpStreak++
+					state.DownStreak = 0
+				} else {
+					state.DownStreak++
+					state.UpStreak = 0
+				}
+				slog.Info("scheduled server probe", "service", target.Name, "status", result.status, "healthy", healthy, "error", probeErrorText(result.err), "latency_ms", result.latency.Milliseconds(), "up_streak", state.UpStreak, "down_streak", state.DownStreak)
+
+				next := state.Status
+				if state.UpStreak >= monitorConfirm {
+					next = monitorUp
+				} else if state.DownStreak >= monitorConfirm {
+					next = monitorDown
+				}
+				if next == previous {
+					continue
+				}
+				state.Status = next
+				state.UpdatedAt = time.Now().UTC()
+				if err := saveMonitorStates(statePath, states); err != nil {
+					slog.Error("could not persist monitor state", "service", target.Name, "error", err)
+				}
+				if next == monitorDown {
+					bot.notifyAdmins(ctx, fmt.Sprintf("🔴 VPN-сервер «%s» недоступен из сети мониторинга.\nПодтверждено %d проверками подряд. Последний результат: %s (%d ms).", target.Name, monitorConfirm, probeDescription(result), result.latency.Milliseconds()))
+				} else if next == monitorUp && previous == monitorDown {
+					bot.notifyAdmins(ctx, fmt.Sprintf("🟢 VPN-сервер «%s» снова доступен из сети мониторинга.\nПодтверждено %d успешными проверками подряд: HTTP 200 (%d ms).", target.Name, monitorConfirm, result.latency.Milliseconds()))
+				}
+			}
 		}
 	}
+}
+
+func probeDescription(result probeResult) string {
+	if result.err != nil {
+		return shortError(result.err)
+	}
+	return fmt.Sprintf("HTTP %d", result.status)
+}
+
+func probeErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return shortError(err)
+}
+
+func loadMonitorStates(path string, servers []server) (map[string]*monitorState, error) {
+	states := make(map[string]*monitorState)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return states, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var saved map[string]monitorState
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return nil, err
+	}
+	for _, target := range servers {
+		state, ok := saved[target.Name]
+		if !ok || state.ConfigFingerprint != serverFingerprint(target) || (state.Status != monitorUp && state.Status != monitorDown) {
+			continue
+		}
+		copy := state
+		states[target.Name] = &copy
+	}
+	return states, nil
+}
+
+func serverFingerprint(target server) string {
+	sum := sha256.Sum256([]byte(target.Name + "\x00" + target.URL))
+	return hex.EncodeToString(sum[:])
+}
+
+func saveMonitorStates(path string, states map[string]*monitorState) error {
+	persisted := make(map[string]monitorState, len(states))
+	for name, state := range states {
+		persisted[name] = *state
+	}
+	data, err := json.MarshalIndent(persisted, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return err
+	}
+	tempPath := path + ".tmp"
+	if err := os.WriteFile(tempPath, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tempPath, path); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	return nil
 }
 
 type telegramBot struct {
@@ -299,7 +434,7 @@ func (b *telegramBot) handleMessage(ctx context.Context, chatID int64, text stri
 	name := strings.SplitN(command[0], "@", 2)[0]
 	switch name {
 	case "/start", "/help":
-		b.sendMessage(ctx, chatID, "👋 Привет! Я проверяю доступность VPN-панелей.\n\n/status или /check — запустить проверку сейчас.\n/help — показать эту справку.\n\nПлановые отчёты приходят автоматически с интервалом CHECK_INTERVAL из настроек сервиса. Чтобы получать их в личный чат, сначала отправьте мне /start.\n\nЕсли вы не администратор, попросите добавить ваш Telegram ID в ADMIN_IDS.")
+		b.sendMessage(ctx, chatID, "👋 Привет! Я проверяю доступность VPN-панелей.\n\n/status или /check — запустить проверку сейчас.\n/help — показать эту справку.\n\nФоновый мониторинг запускается с интервалом CHECK_INTERVAL. Я напишу только при подтверждённом изменении состояния: после 3 проверок подряд без HTTP 200 или после 3 успешных ответов HTTP 200.\n\nЧтобы получать уведомления в личный чат, сначала отправьте мне /start. Если вы не администратор, попросите добавить ваш Telegram ID в ADMIN_IDS.")
 	case "/status", "/check":
 		b.sendMessage(ctx, chatID, "Проверяю панели…")
 		results := checkAll(ctx, b.probeClient, b.servers)
@@ -328,7 +463,7 @@ func (b *telegramBot) notifyAdmins(ctx context.Context, message string) {
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	for _, id := range ids {
-		b.sendMessage(ctx, id, "Плановая проверка VPN:\n"+message)
+		b.sendMessage(ctx, id, message)
 	}
 }
 
