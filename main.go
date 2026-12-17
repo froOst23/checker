@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -69,12 +70,11 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	bot := telegramBot{token: token, client: &http.Client{Timeout: 40 * time.Second}, probeClient: client, servers: configuredServers, admins: admins}
 	if interval > 0 {
-		go runScheduler(ctx, client, interval, configuredServers)
+		go runScheduler(ctx, interval, &bot)
 		slog.Info("scheduled checks enabled", "interval", interval.String())
 	}
-
-	bot := telegramBot{token: token, client: &http.Client{Timeout: 40 * time.Second}, probeClient: client, servers: configuredServers, admins: admins}
 	if err := bot.run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		slog.Error("telegram bot stopped", "error", err)
 		os.Exit(1)
@@ -185,7 +185,7 @@ func checkAll(ctx context.Context, client *http.Client, servers []server) []prob
 	for _, target := range servers {
 		result := probe(ctx, client, target)
 		if result.err != nil {
-			slog.Warn("service probe failed", "service", target.Name, "latency_ms", result.latency.Milliseconds(), "error", result.err.Error())
+			slog.Warn("service probe failed", "service", target.Name, "latency_ms", result.latency.Milliseconds(), "error", shortError(result.err))
 		} else {
 			slog.Info("service probe succeeded", "service", target.Name, "status", result.status, "latency_ms", result.latency.Milliseconds())
 		}
@@ -194,7 +194,7 @@ func checkAll(ctx context.Context, client *http.Client, servers []server) []prob
 	return results
 }
 
-func runScheduler(ctx context.Context, client *http.Client, interval time.Duration, servers []server) {
+func runScheduler(ctx context.Context, interval time.Duration, bot *telegramBot) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -202,7 +202,8 @@ func runScheduler(ctx context.Context, client *http.Client, interval time.Durati
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			checkAll(ctx, client, servers)
+			results := checkAll(ctx, bot.probeClient, bot.servers)
+			bot.notifyAdmins(ctx, formatReport(results))
 		}
 	}
 }
@@ -298,21 +299,36 @@ func (b *telegramBot) handleMessage(ctx context.Context, chatID int64, text stri
 	name := strings.SplitN(command[0], "@", 2)[0]
 	switch name {
 	case "/start", "/help":
-		b.sendMessage(ctx, chatID, "VPN checker\n/status или /check — проверить доступность панелей по HTTPS.")
+		b.sendMessage(ctx, chatID, "👋 Привет! Я проверяю доступность VPN-панелей.\n\n/status или /check — запустить проверку сейчас.\n/help — показать эту справку.\n\nПлановые отчёты приходят автоматически с интервалом CHECK_INTERVAL из настроек сервиса. Чтобы получать их в личный чат, сначала отправьте мне /start.\n\nЕсли вы не администратор, попросите добавить ваш Telegram ID в ADMIN_IDS.")
 	case "/status", "/check":
 		b.sendMessage(ctx, chatID, "Проверяю панели…")
 		results := checkAll(ctx, b.probeClient, b.servers)
-		var report strings.Builder
-		for _, result := range results {
-			if result.err != nil {
-				fmt.Fprintf(&report, "❌ %s — недоступен (%s, %d ms)\n", result.server.Name, shortError(result.err), result.latency.Milliseconds())
-			} else {
-				fmt.Fprintf(&report, "✅ %s — HTTP %d (%d ms)\n", result.server.Name, result.status, result.latency.Milliseconds())
-			}
-		}
-		b.sendMessage(ctx, chatID, strings.TrimSpace(report.String()))
+		b.sendMessage(ctx, chatID, formatReport(results))
 	default:
 		b.sendMessage(ctx, chatID, "Неизвестная команда. Используйте /status для проверки.")
+	}
+}
+
+func formatReport(results []probeResult) string {
+	var report strings.Builder
+	for _, result := range results {
+		if result.err != nil {
+			fmt.Fprintf(&report, "❌ %s — недоступен (%s, %d ms)\n", result.server.Name, shortError(result.err), result.latency.Milliseconds())
+		} else {
+			fmt.Fprintf(&report, "✅ %s — HTTP %d (%d ms)\n", result.server.Name, result.status, result.latency.Milliseconds())
+		}
+	}
+	return strings.TrimSpace(report.String())
+}
+
+func (b *telegramBot) notifyAdmins(ctx context.Context, message string) {
+	ids := make([]int64, 0, len(b.admins))
+	for id := range b.admins {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		b.sendMessage(ctx, id, "Плановая проверка VPN:\n"+message)
 	}
 }
 
