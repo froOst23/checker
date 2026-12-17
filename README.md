@@ -8,7 +8,9 @@
 
 ```sh
 cp .env.example .env
+cp config/servers.example.json config/servers.json
 # Отредактируйте .env и задайте TELEGRAM_BOT_TOKEN
+# При необходимости измените список панелей в config/servers.json
 docker compose up -d --build
 ```
 
@@ -21,7 +23,7 @@ docker compose down
 
 Пользователи, перечисленные в `ADMIN_IDS` в `.env` через запятую, могут вызывать `/status` или `/check`. Например: `ADMIN_IDS=142371402,987654321`. Остальные отправители игнорируются. Неавторизованные запросы логируются с Telegram user ID.
 
-Список проверяемых панелей находится в [`config/servers.json`](config/servers.json). Для добавления сервера добавьте объект с уникальным `name` и HTTPS-адресом `url`. Compose монтирует папку `config` в контейнер только для чтения; после изменения списка перезапустите контейнер: `docker compose restart`.
+Пример конфигурации панелей находится в [`config/servers.example.json`](config/servers.example.json). Скопируйте его в `config/servers.json` и укажите свои серверы: каждому объекту нужны уникальное имя `name` и HTTPS-адрес `url`. Рабочий `servers.json` не хранится в репозитории. Compose монтирует папку `config` в контейнер только для чтения; после изменения списка перезапустите контейнер: `docker compose restart`.
 
 ## Плановый опрос
 
