@@ -1,2 +1,2 @@
 .env
-**/servers.json
+config/servers.json
